@@ -826,6 +826,52 @@ def get_lm_cache_length() -> int | None:
     )
 
 
+# Long single-pass autoregressive generation drifts: later speech tends to
+# accelerate as LM hidden state accumulates. Splitting long input into
+# sentence-aligned segments and regenerating each from a fresh prefill resets
+# the drift at every sentence boundary.
+LONG_TEXT_SPLIT_TRIGGER = 80  # chars of body text beyond which we split
+LONG_TEXT_SEGMENT_MAX = 60    # target max chars per segment
+
+
+def _split_leading_conditioning(text: str) -> tuple[str, str]:
+    """Split off leading ``(control)`` / ``[voice description]`` groups."""
+    match = re.match(r"^(?:\([^()]*\)|\[[^\[\]]*\])+", text)
+    if not match:
+        return "", text
+    return match.group(0), text[match.end():]
+
+
+def split_text_for_generation(text: str) -> list[str]:
+    """Split long text into sentence-aligned segments (see above)."""
+    if len(text) <= LONG_TEXT_SEGMENT_MAX:
+        return [text]
+    pieces = [p for p in re.split(r"(?<=[。！？!?；;])", text) if p.strip()]
+    segments: list[str] = []
+    buf = ""
+    for piece in pieces:
+        if buf and len(buf) + len(piece) > LONG_TEXT_SEGMENT_MAX:
+            segments.append(buf)
+            buf = piece
+        else:
+            buf += piece
+    if buf:
+        segments.append(buf)
+
+    result: list[str] = []
+    for seg in segments:
+        # Hard-split oversized runs on commas, else by length.
+        while len(seg) > LONG_TEXT_SEGMENT_MAX * 2:
+            cut = seg.rfind("，", LONG_TEXT_SEGMENT_MAX, LONG_TEXT_SEGMENT_MAX * 2)
+            if cut <= 0:
+                cut = LONG_TEXT_SEGMENT_MAX * 2
+            result.append(seg[: cut + 1])
+            seg = seg[cut + 1:]
+        if seg.strip():
+            result.append(seg.strip())
+    return result
+
+
 def validate_voice_parameters(max_length, cfg_value, inference_timesteps):
     cache_length = get_lm_cache_length()
     if max_length <= 0:
@@ -1086,33 +1132,28 @@ def generate_audio_chunks(
             prompt_prefix_feat_cond = load_voice_prompt_cond(voice_name)
             prompt_decode_context = load_voice_prompt_decode_context(voice_name)
 
-    target_text_length = len(generator._encode_text(final_text))
-    effective_max_length = min(int(target_text_length * 6.0 + 10), int(max_length))
-
-    gen_kwargs = dict(
-        target_text=final_text,
+    base_gen_kwargs = dict(
         cfg_value=cfg_value,
         inference_timesteps=inference_timesteps,
-        max_len=effective_max_length,
         seed=request.seed,
     )
     if voice_name is not None:
-        gen_kwargs["lm_prefix_cache_path"] = gen_kwargs_lm_prefix_cache_path
-        gen_kwargs["lm_prefix_cache_read_paths"] = (
+        base_gen_kwargs["lm_prefix_cache_path"] = gen_kwargs_lm_prefix_cache_path
+        base_gen_kwargs["lm_prefix_cache_read_paths"] = (
             gen_kwargs_lm_prefix_cache_read_paths
         )
     if reference_path is not None:
-        gen_kwargs["reference_wav_path"] = reference_path
+        base_gen_kwargs["reference_wav_path"] = reference_path
     elif reference_audio_embed is not None:
-        gen_kwargs["reference_audio_embed"] = reference_audio_embed
+        base_gen_kwargs["reference_audio_embed"] = reference_audio_embed
     if prompt_path is not None:
-        gen_kwargs["prompt_wav_path"] = prompt_path
-        gen_kwargs["prompt_text"] = prompt_text_clean
+        base_gen_kwargs["prompt_wav_path"] = prompt_path
+        base_gen_kwargs["prompt_text"] = prompt_text_clean
     elif prompt_audio_embed is not None:
-        gen_kwargs["prompt_audio_embed"] = prompt_audio_embed
-        gen_kwargs["prompt_prefix_feat_cond"] = prompt_prefix_feat_cond
-        gen_kwargs["prompt_decode_context"] = prompt_decode_context
-        gen_kwargs["prompt_text"] = prompt_text_clean
+        base_gen_kwargs["prompt_audio_embed"] = prompt_audio_embed
+        base_gen_kwargs["prompt_prefix_feat_cond"] = prompt_prefix_feat_cond
+        base_gen_kwargs["prompt_decode_context"] = prompt_decode_context
+        base_gen_kwargs["prompt_text"] = prompt_text_clean
 
     has_reference = reference_path is not None or reference_audio_embed is not None
     has_prompt = prompt_path is not None or prompt_audio_embed is not None
@@ -1124,9 +1165,18 @@ def generate_audio_chunks(
         mode = "continuation"
     else:
         mode = "zero_shot"
+
+    # Split long input into segments so each sentence-sized piece is generated
+    # from a fresh prefill, resetting the AR drift that speeds up long audio.
+    prefix, body = _split_leading_conditioning(final_text)
+    if len(body) > LONG_TEXT_SPLIT_TRIGGER:
+        segments = [prefix + seg for seg in split_text_for_generation(body)]
+    else:
+        segments = [final_text]
+
     print(
         f"🎤 generate_audio_chunks: mode={mode}, text={final_text[:80]!r}..., "
-        f"max_len={effective_max_length}, cfg={cfg_value}, steps={inference_timesteps}",
+        f"segments={len(segments)}, cfg={cfg_value}, steps={inference_timesteps}",
         flush=True,
     )
     import sys
@@ -1136,18 +1186,34 @@ def generate_audio_chunks(
 
     try:
         chunk_idx = 0
-        for audio_chunk in generator.generate_streaming(
-            **gen_kwargs,
-            metrics_callback=metrics_callback,
-        ):
-            if cancellation_event.is_set():
+        cancelled = False
+        for seg_i, segment_text in enumerate(segments):
+            seg_kwargs = dict(base_gen_kwargs)
+            seg_kwargs["target_text"] = segment_text
+            seg_token_len = len(generator._encode_text(segment_text))
+            seg_kwargs["max_len"] = min(int(seg_token_len * 6.0 + 10), int(max_length))
+            if len(segments) > 1:
                 print(
-                    f"🛑 generate_audio_chunks: cancelled at chunk {chunk_idx}",
+                    f"🎤 segment {seg_i + 1}/{len(segments)} "
+                    f"(max_len={seg_kwargs['max_len']}): {segment_text[:60]!r}",
+                    flush=True,
+                )
+            for audio_chunk in generator.generate_streaming(
+                **seg_kwargs,
+                metrics_callback=metrics_callback,
+            ):
+                if cancellation_event.is_set():
+                    cancelled = True
+                    break
+                chunk_idx += 1
+                yield audio_chunk.astype(np.float32)
+            if cancelled:
+                print(
+                    f"🛑 generate_audio_chunks: cancelled at segment "
+                    f"{seg_i + 1}/{len(segments)}, chunk {chunk_idx}",
                     flush=True,
                 )
                 break
-            chunk_idx += 1
-            yield audio_chunk.astype(np.float32)
     except GeneratorExit:
         print("generate_audio_chunks: GeneratorExit", flush=True)
     except Exception as e:
