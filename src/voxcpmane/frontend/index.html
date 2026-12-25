@@ -603,12 +603,14 @@ async function streamAndPlay() {
     if (isStreaming) {
         if (isStreamPaused) {
             isStreamPaused = false;
+            audioContext?.resume();
             if (resumeStreamResolve) { resumeStreamResolve(); resumeStreamResolve = null; }
             pauseBtn.innerHTML = '<i class="fa-solid fa-circle-pause mr-1"></i> <span>暂停播放</span>';
             document.getElementById('progressLabel').textContent = '播放中...';
             updateGenerationStatus('🎵 实时播放中...', 'processing');
         } else {
             isStreamPaused = true;
+            audioContext?.suspend();
             if (resumeStreamResolve) { resumeStreamResolve(); resumeStreamResolve = null; }
             pauseBtn.innerHTML = '<i class="fa-solid fa-circle-play mr-1"></i> <span>继续播放</span>';
             updateGenerationStatus('⏸️ 已暂停', 'warning');
@@ -642,12 +644,14 @@ async function streamAndPlay() {
             const errorText = await res.text();
             throw new Error(diagnoseError(res.status, '', errorText));
         }
-        const sampleRate = parseInt(res.headers.get('X-Sample-Rate') || '24000');
-        audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate });
+        const sampleRate = parseInt(res.headers.get('X-Sample-Rate') || '48000');
+        // 不强制 sampleRate：让 AudioContext 跟随当前默认输出设备（如 AirPods 通常为 44.1kHz），
+        // 48kHz 的 PCM 会由 Web Audio 自动重采样，避免绑定到错误的输出设备
+        audioContext = new (window.AudioContext || window.webkitAudioContext)();
         const reader = res.body.getReader();
         const chunks = [];
         let totalBytes = 0;
-        let firstChunkTime = performance.now();
+        let ttfbLogged = false;
         updateGenerationStatus('🎵 正在接收音频流...', 'processing');
 
         const playQueue = [];
@@ -661,16 +665,19 @@ async function streamAndPlay() {
             if (done) { updateProgress(100); break; }
             chunks.push(value);
             totalBytes += value.length;
-            if (!firstChunkTime) {
+            if (!ttfbLogged) {
+                ttfbLogged = true;
                 const ttfb = ((performance.now() - generationStartTime) / 1000).toFixed(2);
                 addLog(`⚡ TTFB: ${ttfb}s`, 'timing');
-                firstChunkTime = performance.now();
             }
             
-            // Decode and schedule each chunk as it arrives for real-time playback
-            const wavBlob = pcm16ToWav([value], sampleRate);
-            const audioData = await wavBlob.arrayBuffer();
-            const audioBuffer = await audioContext.decodeAudioData(audioData);
+            // PCM16 -> Float32 直接建 AudioBuffer，省掉 WAV 封装/解码往返
+            const numSamples = value.length >> 1;
+            const pcm16 = new Int16Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+            const f32 = new Float32Array(numSamples);
+            for (let i = 0; i < numSamples; i++) f32[i] = pcm16[i] / 32768;
+            const audioBuffer = audioContext.createBuffer(1, numSamples, sampleRate);
+            audioBuffer.copyToChannel(f32, 0);
             const src = audioContext.createBufferSource();
             lastSrc = src;
             src.buffer = audioBuffer;
@@ -685,9 +692,10 @@ async function streamAndPlay() {
             updateProgress(prog, true);
         }
 
-        // Finalize playback
+        // Finalize playback: close the context only after the last source ends
         if (lastSrc) {
             lastSrc.onended = () => {
+                audioContext?.close().catch(() => {});
                 updateGenerationStatus(`✅ 流式播放完成!`, 'success');
                 addLog(`✅ 流式播放完成! | ${((totalBytes/1024/1024)).toFixed(1)}MB`, 'success');
             };
@@ -707,8 +715,8 @@ async function streamAndPlay() {
             addLog(`❌ 流式播放失败: ${err.message}`, 'error');
             updateGenerationStatus(`❌ ${err.message}`, 'error');
         }
+        audioContext?.close().catch(() => {});
     } finally {
-        audioContext?.close();
         // Enable download button when audio is available
         if (currentAudioUrl) {
             const dlBtn = document.getElementById('downloadBtn');
@@ -745,12 +753,12 @@ function pcm16ToWav(chunks, sampleRate) {
     writeString(view, 36, 'data');
     view.setUint32(40, totalSamples * 2, true);
     
-    // Write PCM data
-    let offset = 44;
+    // Write PCM data (bulk typed-array copy instead of per-byte loop)
+    const bytes = new Uint8Array(buffer, wavHeaderSize);
+    let offset = 0;
     for (const chunk of chunks) {
-        for (let i = 0; i < chunk.length; i++) {
-            view.setUint8(offset++, chunk[i]);
-        }
+        bytes.set(chunk, offset);
+        offset += chunk.length;
     }
     
     return new Blob([buffer], { type: 'audio/wav' });
@@ -767,15 +775,24 @@ function writeString(view, offset, string) {
 // ===== 播放/暂停 =====
 async function togglePlayPause() {
     if (isStreaming) {
-        isStreamPaused = false;
-        if (resumeStreamResolve) { resumeStreamResolve(); resumeStreamResolve = null; }
-        pauseBtn.innerHTML = '<i class="fa-solid fa-circle-pause mr-1"></i> <span>暂停播放</span>';
-        document.getElementById('progressLabel').textContent = '播放中...';
-        updateGenerationStatus('🎵 实时播放中...', 'processing');
-    } else {
-        if (!mainPlayer.src) { updateGenerationStatus('⚠️ 请先生成音频', 'warning'); return; }
-        if (mainPlayer.paused) mainPlayer.play(); else mainPlayer.pause();
+        if (isStreamPaused) {
+            isStreamPaused = false;
+            audioContext?.resume();
+            if (resumeStreamResolve) { resumeStreamResolve(); resumeStreamResolve = null; }
+            pauseBtn.innerHTML = '<i class="fa-solid fa-circle-pause mr-1"></i> <span>暂停播放</span>';
+            document.getElementById('progressLabel').textContent = '播放中...';
+            updateGenerationStatus('🎵 实时播放中...', 'processing');
+        } else {
+            isStreamPaused = true;
+            audioContext?.suspend();
+            if (resumeStreamResolve) { resumeStreamResolve(); resumeStreamResolve = null; }
+            pauseBtn.innerHTML = '<i class="fa-solid fa-circle-play mr-1"></i> <span>继续播放</span>';
+            updateGenerationStatus('⏸️ 已暂停', 'warning');
+        }
+        return;
     }
+    if (!mainPlayer.src) { updateGenerationStatus('⚠️ 请先生成音频', 'warning'); return; }
+    if (mainPlayer.paused) mainPlayer.play(); else mainPlayer.pause();
 }
 
 mainPlayer.addEventListener('play', () => { if (!isStreaming) { pauseBtn.innerHTML = '<i class="fa-solid fa-circle-pause mr-1"></i> <span>暂停播放</span>'; document.getElementById('progressLabel').textContent = '播放中...'; updateGenerationStatus('🎵 正在播放成品音频', 'success'); } });
@@ -783,35 +800,12 @@ mainPlayer.addEventListener('pause', () => { if (!isStreaming) { pauseBtn.innerH
 mainPlayer.addEventListener('ended', () => { if (!isStreaming) { pauseBtn.innerHTML = '<i class="fa-solid fa-circle-play mr-1"></i> <span>播放/暂停</span>'; document.getElementById('progressLabel').textContent = '准备就绪'; updateProgress(0); updateGenerationStatus('✅ 播放完毕', 'success'); } });
 
 // ===== 工具函数 =====
-function updateProgress(p, isGenerating = false) {
-    const bar = document.getElementById('progressBar');
-    if (isGenerating && !window._simStarted) {
-        window._simStarted = true;
-        simulateProgress();
-    } else if (!isGenerating) {
-        window._simStarted = false;
-        if (window._simInterval) clearInterval(window._simInterval);
-    }
-    bar.style.width = p+'%'; 
-    document.getElementById('progressPercent').textContent = Math.round(p)+'%';
+function updateProgress(p) {
+    document.getElementById('progressBar').style.width = p + '%';
+    document.getElementById('progressPercent').textContent = Math.round(p) + '%';
 }
 
-function simulateProgress() {
-    const el = document.getElementById('progressPercent');
-    let current = 0;
-    window._simInterval = setInterval(() => {
-        if (!document.getElementById('progressBar').classList.contains('generating')) {
-            clearInterval(window._simInterval);
-            return;
-        }
-        // 随机跳动到 1-95%
-        current = Math.min(95, current + Math.floor(Math.random() * 8));
-        el.textContent = current + '%';
-    }, 300);
-}
 function resetStreamUI() {
-    window._simStarted = false;
-    if (window._simInterval) clearInterval(window._simInterval);
     isStreaming = false; isStreamPaused = false; resumeStreamResolve = null;
     document.getElementById('playBtn').disabled = false; document.getElementById('playBtn').innerHTML = '<i class="fa-solid fa-bolt mr-1"></i> <span>实时播放</span>';
     

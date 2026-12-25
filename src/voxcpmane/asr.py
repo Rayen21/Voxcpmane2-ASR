@@ -10,6 +10,8 @@ from __future__ import annotations
 import os
 import time
 import asyncio
+import platform
+import threading
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -25,28 +27,53 @@ _asr_model = None  # WhisperModel instance
 _asr_loaded_at: float = 0.0
 _asr_device: str = ''
 _asr_language: str = 'zh'  # default to Chinese
+_asr_lock = threading.Lock()
+_model_size: str = 'small'
 
 _MODEL_MAP = {
     'tiny': 'Systran/faster-whisper-tiny',
     'base': 'Systran/faster-whisper-base',
     'small': 'Systran/faster-whisper-small',
+    'large-v3': 'Systran/faster-whisper-large-v3',
 }
 
-_DEFAULT_MODEL = 'small'
+
+def set_model_size(size: str) -> None:
+    """Select the whisper model size before first use (e.g. from a CLI flag)."""
+    global _model_size
+    if size not in _MODEL_MAP:
+        raise ValueError(
+            f"Unknown ASR model size: {size!r}. Choose from {sorted(_MODEL_MAP)}"
+        )
+    _model_size = size
 
 
 def _detect_device() -> str:
-    try:
-        import platform
-        info = platform.mac_ver()[0]
-        if 'M4' in info or 'M3' in info:
-            return 'm-series-latest'
-        elif 'M2' in info:
-            return 'm-series-m2'
-        else:
-            return 'm-series-early'
-    except Exception:
-        return 'unknown'
+    # NOTE: platform.mac_ver() returns the macOS version, not the chip.
+    # platform.machine() reports the CPU architecture ('arm64' on Apple Silicon).
+    machine = platform.machine().lower()
+    if machine == 'arm64':
+        return 'apple-silicon'
+    return machine or 'unknown'
+
+
+def _create_whisper_model(whisper_cls, model_size: str):
+    """Instantiate WhisperModel from the local HF snapshot when available,
+    otherwise download it. Returns the model (never None)."""
+    hf_home = os.path.expanduser('~/.cache/huggingface')
+    model_dir = os.path.join(
+        hf_home, 'hub', f'models--Systran--faster-whisper-{model_size}'
+    )
+    snapshots = os.path.join(model_dir, 'snapshots')
+    if os.path.isdir(snapshots):
+        for d in sorted(os.listdir(snapshots)):
+            p = os.path.join(snapshots, d)
+            if os.path.exists(os.path.join(p, 'model.bin')):
+                print(f"Using cached model from {p}")
+                return whisper_cls(p, device='auto', compute_type='int8')
+
+    # Fallback: download from HF
+    return whisper_cls(_MODEL_MAP[model_size], device='auto', compute_type='int8')
 
 
 def load_asr_model(
@@ -55,52 +82,31 @@ def load_asr_model(
 ) -> Tuple[object, str]:
     global _asr_model, _asr_loaded_at, _asr_device, _asr_language
 
-    if _asr_model is not None and time.time() - _asr_loaded_at < 300:
+    if _asr_model is not None:
         return (_asr_model, _asr_device)
 
-    device = device or _detect_device()
-    model_size = _DEFAULT_MODEL  # always use small for best quality/speed balance
+    with _asr_lock:
+        # Double-check: another thread may have loaded the model meanwhile.
+        if _asr_model is not None:
+            return (_asr_model, _asr_device)
 
-    print(f"Loading faster-whisper '{model_size}' on {device}...")
-    start_time = time.time()
+        device = device or _detect_device()
+        model_size = _model_size
 
-    from faster_whisper import WhisperModel
+        print(f"Loading faster-whisper '{model_size}' on {device}...")
+        start_time = time.time()
 
-    # Use local snapshots directory directly (no download)
-    hf_home = os.path.expanduser('~/.cache/huggingface')
-    model_dir = os.path.join(hf_home, 'hub', 'models--Systran--faster-whisper-' + model_size)
-    
-    if os.path.isdir(model_dir):
-        snap_dir = os.path.join(model_dir, 'snapshots')
-        if os.path.isdir(snap_dir):
-            for d in os.listdir(snap_dir):
-                p = os.path.join(snap_dir, d)
-                if os.path.exists(os.path.join(p, 'model.bin')):
-                    print(f"Using cached model from {p}")
-                    model = WhisperModel(
-                        p,
-                        device='auto',
-                        compute_type='int8',
-                    )
-                    _asr_model = model
-                    _asr_loaded_at = time.time()
-                    _asr_device = device
-                    _asr_language = language
-                    elapsed = time.time() - start_time
-                    print(f"Loaded faster-whisper in {elapsed:.1f}s on {device}")
-                    return (_asr_model, device)
+        from faster_whisper import WhisperModel
 
-    # Fallback: download from HF (will fail without auth on mirror)
-    model = WhisperModel(
-        _MODEL_MAP[model_size],
-        device='auto',
-        compute_type='int8',
-    )
-    _asr_language = language
+        model = _create_whisper_model(WhisperModel, model_size)
 
-    elapsed = time.time() - start_time
-    print(f"Loaded faster-whisper in {elapsed:.1f}s on {device}")
-    return (_asr_model, device)
+        _asr_model = model
+        _asr_loaded_at = time.time()
+        _asr_device = device
+        _asr_language = language
+        elapsed = time.time() - start_time
+        print(f"Loaded faster-whisper in {elapsed:.1f}s on {device}")
+        return (_asr_model, device)
 
 
 def load_audio_for_asr(audio_path: str, target_sr: int = 16000) -> np.ndarray:
@@ -141,7 +147,7 @@ def transcribe_audio(
 
     _asr_language = language or 'auto'
 
-    if _asr_model is None or time.time() - _asr_loaded_at > 300:
+    if _asr_model is None:
         load_asr_model(language=language)
 
     model = _asr_model
@@ -178,6 +184,6 @@ def get_asr_status() -> dict:
         'loaded': _asr_model is not None,
         'device': _asr_device,
         'language': _asr_language,
-        'model_size': _DEFAULT_MODEL,
+        'model_size': _model_size,
         'uptime_seconds': time.time() - _asr_loaded_at if _asr_model else 0,
     }

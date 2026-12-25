@@ -28,6 +28,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import soundfile
 from pydantic import BaseModel
 from typing import Optional
+from contextlib import asynccontextmanager
 import aiofiles
 from huggingface_hub import snapshot_download
 import asyncio
@@ -47,6 +48,7 @@ from .metrics import (
 )
 import voxcpmane.metrics as metrics
 
+from . import asr as asr_module
 from .asr import async_transcribe
 
 try:
@@ -549,7 +551,15 @@ def generation_worker():
 
 
 SAMPLE_RATE = 48000
-app = FastAPI(title="VoxCPM2 TTS Server")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    threading.Thread(target=generation_worker, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="VoxCPM2 TTS Server", lifespan=lifespan)
 CACHED_VOICE_TEXT = """Jittery Jack's jam jars jiggled jauntily, jolting Jack's jumbled jelly-filled jars joyously.
 Cindy's circular cymbals clanged cheerfully, clashing crazily near Carla's crashing crockery.
 You think you can just waltz in here and cause chaos? Well, I've got news for you."""
@@ -560,7 +570,7 @@ FRONTEND_FILE = APP_DIR / "frontend" / "index.html"
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["X-Sample-Rate"],
@@ -585,11 +595,11 @@ class SpeechRequest(BaseModel):
 
 
 class CreateVoiceRequest(BaseModel):
-   voice_name: str
-   reference_wav_path: Optional[str] = None
-   prompt_text: Optional[str] = ""
-   replace: Optional[bool] = False
-   mode: Optional[str] = "controllable"  # "extreme_clone" | "controllable"
+    voice_name: str
+    reference_wav_path: Optional[str] = None
+    prompt_text: Optional[str] = ""
+    replace: Optional[bool] = False
+    mode: Optional[str] = "controllable"  # "extreme_clone" | "controllable"
 
 
 class VoiceStore:
@@ -1151,11 +1161,6 @@ def generate_audio_chunks(
         cancellation_event.set()
 
 
-@app.on_event("startup")
-async def startup_event():
-    threading.Thread(target=generation_worker, daemon=True).start()
-
-
 @app.get("/", response_class=HTMLResponse)
 async def get_frontend():
     try:
@@ -1165,21 +1170,24 @@ async def get_frontend():
         return HTMLResponse(content="<h1>index.html not found</h1>", status_code=404)
 
 
-async def poll_queue_for_chunks(output_queue, poll_interval=0.005, on_metric=None):
+async def poll_queue_for_chunks(output_queue, on_metric=None):
+    """Yield audio chunks from a generation job, event-driven (no busy polling).
+
+    The worker thread always terminates with a ``None`` sentinel, so the
+    blocking ``queue.get`` below is guaranteed to return.
+    """
+    loop = asyncio.get_running_loop()
     while True:
-        try:
-            item = output_queue.get_nowait()
-            if item is None:
-                break
-            elif isinstance(item, Exception):
-                raise item
-            elif isinstance(item, GenerationMetricEvent):
-                if on_metric is not None:
-                    on_metric(item)
-            else:
-                yield item
-        except queue.Empty:
-            await asyncio.sleep(poll_interval)
+        item = await loop.run_in_executor(None, output_queue.get)
+        if item is None:
+            break
+        elif isinstance(item, Exception):
+            raise item
+        elif isinstance(item, GenerationMetricEvent):
+            if on_metric is not None:
+                on_metric(item)
+        else:
+            yield item
 
 
 
@@ -1191,9 +1199,10 @@ async def upload_audio(file: UploadFile = File(...)):
     if ext not in allowed_ext:
         raise HTTPException(status_code=400, detail=f"Unsupported file format: {ext}")
 
-    # Sanitize filename
+    # Sanitize filename and prefix a timestamp so same-name uploads never collide
     safe_name = re.sub(r"[^a-zA-Z0-9_.\-]", "_", file.filename)
-    dest_path = os.path.join(UPLOAD_DIR, safe_name)
+    unique_name = f"{time.time_ns()}_{safe_name}"
+    dest_path = os.path.join(UPLOAD_DIR, unique_name)
 
     with open(dest_path, "wb") as f:
         content = await file.read()
@@ -1202,7 +1211,7 @@ async def upload_audio(file: UploadFile = File(...)):
     return JSONResponse(content={
         "status": "success",
         "file_path": dest_path,
-        "file_name": safe_name,
+        "file_name": unique_name,
         "size_bytes": len(content),
     })
 
@@ -1610,6 +1619,15 @@ def main():
         ),
     )
     parser.add_argument(
+        "--asr-model",
+        choices=("tiny", "base", "small", "large-v3"),
+        default="small",
+        help=(
+            "faster-whisper model size used for automatic transcription of "
+            "reference audio. Larger = better accuracy, slower. Default: small."
+        ),
+    )
+    parser.add_argument(
         "--vae-early-decode-steps",
         type=int,
         default=16,
@@ -1676,13 +1694,14 @@ def main():
     global CUSTOM_VOICE_CACHE_DIR
     CUSTOM_VOICE_CACHE_DIR = args.cache_dir
     metrics.LIVE_RTF_METRICS = str(args.live_rtf)
+    asr_module.set_model_size(args.asr_model)
     os.makedirs(CUSTOM_VOICE_CACHE_DIR, exist_ok=True)
 
     load_model(
         **{
             k: v
             for k, v in vars(args).items()
-            if k not in {"cache_dir", "host", "port", "live_rtf"}
+            if k not in {"cache_dir", "host", "port", "live_rtf", "asr_model"}
         }
     )
 
