@@ -47,8 +47,7 @@
 
 ### 7. Editable Install 开发模式
 - `pip install -e .` 让仓库代码直接映射到 conda 环境
-- Python 后端修改即时生效，无需重新安装
-- 前端文件需手动同步到 site-packages
+- Python 后端与前端文件修改都即时生效，重启服务即可，无需重新安装
 
 ---
 
@@ -112,14 +111,7 @@ curl -s http://127.0.0.1:8000/health
 # 应返回 {"status": "ok"}
 ```
 
-### Step 6: 前端文件同步（开发时）
-
-每次修改 `src/voxcpmane/frontend/index.html` 后：
-```bash
-cp src/voxcpmane/frontend/index.html    $(python -c "import voxcpmane; import os; print(os.path.dirname(voxcpmane.__file__))")/frontend/index.html
-```
-
-### Step 7: 停止服务
+### Step 6: 停止服务
 
 ```bash
 # 找到服务器进程
@@ -158,7 +150,7 @@ kill <PID>
 ├── feat_encoder.py    # 特征编码器
 ├── metrics.py         # RTF 指标统计
 └── frontend/
-    └── index.html     # Web UI（需手动同步到 site-packages）
+    └── index.html     # Web UI（editable install 下直接生效）
 ```
 
 ---
@@ -166,7 +158,7 @@ kill <PID>
 ## 常见问题
 
 **Q: 修改代码后没生效？**
-A: Python 后端通过 editable install 自动同步，无需操作。前端文件需手动复制（见 Step 6）。
+A: editable install 下前后端都直接读取仓库文件，重启 `voxcpmane2-server` 即可生效，无需重新安装或手动复制。
 
 **Q: M1 启动报错 `MLModelConfiguration`？**
 A: 必须使用 `--split-base-lm` 参数。

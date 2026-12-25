@@ -1,0 +1,21 @@
+name: tests
+
+on:
+  push:
+    branches: [main, voxcpmane2]
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install portaudio (required by sounddevice)
+        run: brew install portaudio
+      - name: Install package
+        run: pip install -e ".[asr,development]" pytest
+      - name: Run tests
+        run: pytest tests -q
